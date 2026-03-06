@@ -1,0 +1,112 @@
+const fs = require("fs");
+const path = require("path");
+const sqlite3 = require("sqlite3").verbose();
+
+const db = new sqlite3.Database("./veritabani.db", (err) => {
+  if (err) {
+    console.error("DB bağlantı hatası:", err.message);
+    process.exit(1);
+  }
+  console.log("SQLite veritabanı hazır: veritabani.db");
+});
+
+db.serialize(() => {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS kullanicilar (
+      id TEXT PRIMARY KEY,
+      gmail TEXT,
+      ip TEXT,
+      kaynak TEXT
+    )
+  `);
+
+  db.run("CREATE INDEX IF NOT EXISTS idx_id ON kullanicilar(id)");
+});
+
+const klasorYolu = __dirname;
+const dosyalar = fs.readdirSync(klasorYolu)
+  .filter(dosya => dosya.toLowerCase().endsWith(".sql") && fs.statSync(path.join(klasorYolu, dosya)).isFile());
+
+let toplamAktarilan = 0;
+
+async function aktarDosya(dosyaAdi) {
+  const dosyaYolu = path.join(klasorYolu, dosyaAdi);
+  console.log(`Aktarılıyor: ${dosyaAdi}`);
+
+  let icerik;
+  try {
+    icerik = fs.readFileSync(dosyaYolu, "utf8");
+  } catch (err) {
+    console.error(`${dosyaAdi} okunamadı: ${err.message}`);
+    return;
+  }
+
+  const satirlar = icerik.split("\n").filter(s => s.trim() !== "");
+  let dosyaAktarilan = 0;
+
+  const stmt = db.prepare("INSERT OR REPLACE INTO kullanicilar (id, gmail, ip, kaynak) VALUES (?, ?, ?, ?)");
+
+  for (let satir of satirlar) {
+    let row = satir.trim();
+    let match = row.match(/\(([^)]+)\)/);
+    if (!match || !match[1]) continue;
+
+    let icerikStr = match[1].trim();
+
+    let parts = [];
+    let current = "";
+    let inQuote = false;
+    let escape = false;
+
+    for (let char of icerikStr) {
+      if (escape) { current += char; escape = false; continue; }
+      if (char === "\\") { escape = true; continue; }
+      if (char === "'") { inQuote = !inQuote; continue; }
+      if (char === "," && !inQuote) { parts.push(current.trim()); current = ""; continue; }
+      current += char;
+    }
+    if (current.trim() !== "") parts.push(current.trim());
+
+    let values = parts.map(v => {
+      v = v.trim();
+      if (v.startsWith("'") && v.endsWith("'")) v = v.slice(1, -1);
+      if (v === "NULL" || v === "null" || v === "") return "-";
+      return v;
+    });
+
+    if (values.length < 9) continue;
+
+    let id = values[0];
+    let gmailRaw = values[1];
+    let ip = values[8] || "-";
+
+    let gmail = "-";
+    try {
+      if (gmailRaw.length > 5 && !gmailRaw.includes(" ") && !gmailRaw.includes("@")) {
+        gmail = Buffer.from(gmailRaw, "base64").toString("utf-8");
+      } else {
+        gmail = gmailRaw;
+      }
+    } catch {
+      gmail = gmailRaw;
+    }
+
+    stmt.run(id, gmail, ip, dosyaAdi);
+    dosyaAktarilan++;
+    toplamAktarilan++;
+  }
+
+  stmt.finalize();
+  console.log(`${dosyaAdi} → ${dosyaAktarilan} kayıt aktarıldı`);
+}
+
+(async () => {
+  for (let dosya of dosyalar) {
+    await aktarDosya(dosya);
+  }
+
+  console.log("\nAktarma tamamlandı!");
+  console.log(`Toplam aktarılan kayıt: ${toplamAktarilan.toLocaleString("tr-TR")}`);
+  console.log("Şimdi botu index.js ile çalıştırabilirsin.");
+  db.close();
+})();
